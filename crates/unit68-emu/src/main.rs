@@ -4,7 +4,8 @@ mod cpu;
 use bus::Unit68Bus;
 use cpu::{CpuError, M68k};
 use minifb::{InputCallback, Key, Scale, Window, WindowOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
@@ -12,7 +13,6 @@ const VGA_WIDTH: usize = 320;
 const VGA_HEIGHT: usize = 200;
 const VGA_PIXELS: usize = VGA_WIDTH * VGA_HEIGHT;
 
-/// Convert an 8-bit RRRGGGBB byte into a 32-bit 0x00RRGGBB pixel for minifb
 #[inline]
 fn rgb332_to_argb(byte: u8) -> u32 {
     let r3 = (byte >> 5) & 0x07;
@@ -26,7 +26,6 @@ fn rgb332_to_argb(byte: u8) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// Captures typed characters from the minifb VGA window and forwards them to UART RX
 struct WindowKeySink {
     queue: Arc<Mutex<Vec<u8>>>,
 }
@@ -53,15 +52,16 @@ fn main() {
 
     bus.load_rom(0, &rom);
 
-    // Compile standalone SRAM user app and preload at bus address 0x012000
+    // Preload default hello app at 0x012000
     let app_src = include_str!("../../../apps/hello.hum");
     let app_bin = humc::compile_to_sram_bin(app_src, 0x012000).expect("App compilation failed");
     bus.sram[0x2000..0x2000 + app_bin.len()].copy_from_slice(&app_bin);
 
     cpu.reset(&mut bus).expect("Reset failed");
 
-    // Non-blocking stdin thread
-    let (tx, rx) = mpsc::channel::<u8>();
+    // 1. Host terminal stdin thread
+    let (rx_tx, rx_rx) = mpsc::channel::<u8>();
+    let stdin_sender = rx_tx.clone();
     thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buf = [0u8; 1];
@@ -69,7 +69,7 @@ fn main() {
             match stdin.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if tx.send(buf[0]).is_err() {
+                    if stdin_sender.send(buf[0]).is_err() {
                         break;
                     }
                 }
@@ -77,9 +77,44 @@ fn main() {
         }
     });
 
-    // Live 320x200 VGA window (2x scaled to 640x400)
+    // 2. TCP Serial Bridge on 127.0.0.1:6800
+    let tcp_clients: Arc<Mutex<Vec<std::net::TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let tcp_clients_accept = Arc::clone(&tcp_clients);
+    thread::spawn(move || {
+        if let Ok(listener) = TcpListener::bind("127.0.0.1:6800") {
+            println!("[UART TCP Bridge listening on 127.0.0.1:6800]");
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_nodelay(true);
+                let mut reader = match stream.try_clone() {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                if let Ok(mut list) = tcp_clients_accept.lock() {
+                    list.push(stream);
+                }
+                let net_sender = rx_tx.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                for &b in &buf[..n] {
+                                    if net_sender.send(b).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    // 3. Live 320x200 VGA window (60 FPS)
     let mut window = Window::new(
-        "UNIT-68 VGA Display (320x200 @ 0xF00000)",
+        "UNIT-68 VGA Display (320x200 @ 0xF00000 | 60Hz VBlank IRQ4)",
         VGA_WIDTH,
         VGA_HEIGHT,
         WindowOptions {
@@ -93,7 +128,6 @@ fn main() {
     window.set_input_callback(Box::new(WindowKeySink {
         queue: Arc::clone(&win_keys),
     }));
-
     window.set_target_fps(60);
 
     let mut framebuffer = vec![0u32; VGA_PIXELS];
@@ -105,7 +139,7 @@ fn main() {
             }
         }
 
-        while let Ok(byte) = rx.try_recv() {
+        while let Ok(byte) = rx_rx.try_recv() {
             bus.uart_rx.push_back(byte);
         }
 
@@ -120,6 +154,19 @@ fn main() {
                     eprintln!("\r\n[CPU FAULT: {:?} at PC=0x{:06X}]", err, cpu.pc);
                     return;
                 }
+            }
+        }
+
+        // Trigger 60 Hz VBlank Autovector IRQ (Level 4 -> vector 28 @ 0x000070)
+        if let Err(err) = cpu.trigger_autovector_irq(4, &mut bus) {
+            eprintln!("\r\n[IRQ FAULT: {:?} at PC=0x{:06X}]", err, cpu.pc);
+            return;
+        }
+
+        if !bus.uart_tx.is_empty() {
+            let tx_bytes: Vec<u8> = bus.uart_tx.drain(..).collect();
+            if let Ok(mut clients) = tcp_clients.lock() {
+                clients.retain_mut(|client| client.write_all(&tx_bytes).is_ok());
             }
         }
 

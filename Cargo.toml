@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/unit68-emu",
     "crates/humc",
+    "crates/unit68-emu",
+    "crates/unit68-ide",
 ]

@@ -1,16 +1,22 @@
 -- os/slag/boot.hum --
--- SLAG OS v0.3 Kernel (TRAP #0 Syscalls), VGA Text Console & Monitor
+-- SLAG OS v0.5 Kernel (TRAP #0 Syscalls, 60Hz VBlank IRQ4, VGA Console & Serial Loader)
 
-UART_STAT = 0xFF0000
-UART_DATA = 0xFF0002
-VRAM      = 0xF00000
-FONT_BASE = 0x00F000
+UART_STAT    = 0xFF0000
+UART_DATA    = 0xFF0002
+VRAM         = 0xF00000
+FONT_BASE    = 0x00F000
 
-LINE_BUF  = 0x010000
-CUR_X     = 0x010100
-CUR_Y     = 0x010104
-FG_COLOR  = 0x010108
-BG_COLOR  = 0x01010C
+LINE_BUF     = 0x010000
+CUR_X        = 0x010100
+CUR_Y        = 0x010104
+FG_COLOR     = 0x010108
+BG_COLOR     = 0x01010C
+VBLANK_TICKS = 0x010110
+
+-- 60 Hz VBlank Autovector Interrupt Handler (Vector 28 @ 0x000070)
+/vblank_irq
+    VBLANK_TICKS.l <- VBLANK_TICKS.l + 1
+\
 
 /vga_clear
     bg.b <- BG_COLOR.b
@@ -270,6 +276,27 @@ BG_COLOR  = 0x01010C
     puts " BYTES\r\n"
 \
 
+/cmd_load
+    addr.l <- parse_hex (arg_ptr 1)
+    len.l  <- parse_hex (arg_ptr 2)
+    puts "RX "
+    put_hex24 len
+    puts "B -> "
+    put_hex24 addr
+    puts "...\r\n"
+
+    i.l <- 0
+    @ i < len
+        (addr + i).b <- getc
+        i <- i + 1
+    ;
+    puts "LOADED "
+    put_hex24 len
+    puts " BYTES @ "
+    put_hex24 addr
+    puts "\r\n"
+\
+
 /cmd_vga
     y.l <- 0
     @ y < 200
@@ -292,11 +319,20 @@ BG_COLOR  = 0x01010C
     call addr
 \
 
+/cmd_ticks
+    t.l <- VBLANK_TICKS.l
+    puts "TICKS: "
+    put_hex24 t
+    puts "\r\n"
+\
+
 /cmd_help
     puts "COMMANDS:\r\n"
     puts " peek <addr>          dump 8 bytes\r\n"
     puts " poke <addr> <val>    write byte\r\n"
     puts " fill <addr> <n> <v>  fill range\r\n"
+    puts " load <addr> <len>    serial RX bin\r\n"
+    puts " ticks                60Hz IRQ count\r\n"
     puts " cls                  clear VGA\r\n"
     puts " vga                  test pattern\r\n"
     puts " run <addr>           call addr\r\n"
@@ -309,6 +345,7 @@ BG_COLOR  = 0x01010C
 --   id 2: getc() -> char
 --   id 3: vga_clear()
 --   id 4: vga_pixel(a1 = x, a2 = y, a3 = color)
+--   id 5: ticks() -> 60Hz VBlank counter
 /slag_syscall id.l a1.l a2.l a3.l
     ? id == 0
         putc a1
@@ -329,17 +366,21 @@ BG_COLOR  = 0x01010C
         (VRAM + (a2 * 320) + a1).b <- a3
         <- 0
     ;
+    ? id == 5
+        <- VBLANK_TICKS.l
+    ;
     <- 0
 \
 
 /main
+    VBLANK_TICKS.l <- 0
     FG_COLOR.b <- 0x76
     BG_COLOR.b <- 0x24
     vga_clear
 
     puts "======================================\r\n"
-    puts "  UNIT-68 / SLAG OS v0.3\r\n"
-    puts "  TRAP #0 KERNEL + VGA MONITOR\r\n"
+    puts "  UNIT-68 / SLAG OS v0.5\r\n"
+    puts "  TRAP #0 + 60Hz VBLANK IRQ4 KERNEL\r\n"
     puts "======================================\r\n"
 
     @ 1 == 1
@@ -354,6 +395,9 @@ BG_COLOR  = 0x01010C
         ? cmd_is "cls"
             vga_clear
         ;
+        ? cmd_is "ticks"
+            cmd_ticks
+        ;
         ? cmd_is "peek"
             cmd_peek
         ;
@@ -362,6 +406,9 @@ BG_COLOR  = 0x01010C
         ;
         ? cmd_is "fill"
             cmd_fill
+        ;
+        ? cmd_is "load"
+            cmd_load
         ;
         ? cmd_is "vga"
             cmd_vga

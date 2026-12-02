@@ -2,7 +2,7 @@
 -- Standalone user program loaded into SRAM @ 0x012000 using SLAG OS syscalls
 
 /main
-    syscall 1 "\r\n[USER APP @ 0x012000] Hello via TRAP #0!\r\n"
+    syscall 1 "\r\n[USER APP @ 0x012000] I hate you via TRAP #0!\r\n"
 
     -- Draw a 64x32 cyan box at (128, 120) via syscall 4 (vga_pixel)
     y.l <- 120
