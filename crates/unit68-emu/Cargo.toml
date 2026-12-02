@@ -5,3 +5,5 @@ edition = "2021"
 description = "Cycle/bus-accurate Motorola 68000 emulator for the UNIT-68 discrete breadboard PC"
 
 [dependencies]
+humc = { path = "../humc" }
+minifb = "0.27"

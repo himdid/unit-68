@@ -1,0 +1,248 @@
+-- os/slag/boot.hum --
+-- SLAG OS v0.1 Interactive Serial Monitor for UNIT-68
+
+UART_STAT = 0xFF0000
+UART_DATA = 0xFF0002
+VRAM      = 0xF00000
+LINE_BUF  = 0x010000
+
+/putc ch.b
+    UART_DATA.b <- ch
+\
+
+/puts str.l
+    i.l <- 0
+    @ (str + i).b != 0
+        putc (str + i).b
+        i <- i + 1
+    ;
+\
+
+-- Blocking read of 1 byte from MC6850 UART RX (polls status bit 0)
+/getc
+    @ (UART_STAT.b & 1) == 0
+    ;
+    <- UART_DATA.b
+\
+
+-- Print single hex nibble (0..15)
+/put_nib n.b
+    v.b <- n & 15
+    ? v < 10
+        putc (v + 48)
+        <-
+    ;
+    putc (v + 55)
+\
+
+-- Print 8-bit hex byte
+/put_hex8 val.b
+    put_nib (val >> 4)
+    put_nib val
+\
+
+-- Print 24-bit hex address
+/put_hex24 addr.l
+    put_hex8 (addr >> 16)
+    put_hex8 (addr >> 8)
+    put_hex8 addr
+\
+
+-- Read a line into LINE_BUF, echo characters, null-terminate
+/readline
+    pos.l <- 0
+    @ 1 == 1
+        ch.b <- getc
+        ? ch == 10 || ch == 13
+            putc 13
+            putc 10
+            (LINE_BUF + pos).b <- 0
+            <-
+        ;
+        ? (ch == 8 || ch == 127) && pos > 0
+            pos <- pos - 1
+            putc 8
+            putc 32
+            putc 8
+        ;
+        ? ch >= 32 && ch < 127 && pos < 120
+            (LINE_BUF + pos).b <- ch
+            pos <- pos + 1
+            putc ch
+        ;
+    ;
+\
+
+-- Advance cursor past spaces in LINE_BUF
+/skip_spaces ptr.l
+    p.l <- ptr
+    @ (p).b == 32
+        p <- p + 1
+    ;
+    <- p
+\
+
+-- Parse hex number starting at `ptr` until space or NUL
+/parse_hex ptr.l
+    p.l <- skip_spaces ptr
+    acc.l <- 0
+    @ 1 == 1
+        c.b <- (p).b
+        ? c >= 48 && c <= 57
+            acc <- (acc << 4) | (c - 48)
+            p <- p + 1
+        ;
+        ? c >= 65 && c <= 70
+            acc <- (acc << 4) | (c - 55)
+            p <- p + 1
+        ;
+        ? c >= 97 && c <= 102
+            acc <- (acc << 4) | (c - 87)
+            p <- p + 1
+        ;
+        ? (c < 48 || c > 57) && (c < 65 || c > 70) && (c < 97 || c > 102)
+            brk
+        ;
+    ;
+    <- acc
+\
+
+-- Return pointer to the N-th space-separated token (0 = command, 1 = arg1, ...)
+/arg_ptr idx.l
+    p.l <- skip_spaces LINE_BUF
+    cur.l <- 0
+    @ cur < idx
+        @ (p).b != 0 && (p).b != 32
+            p <- p + 1
+        ;
+        p <- skip_spaces p
+        cur <- cur + 1
+    ;
+    <- p
+\
+
+-- Check if command at LINE_BUF starts with `cmd` (followed by space or NUL)
+/cmd_is cmd.l
+    p.l <- skip_spaces LINE_BUF
+    i.l <- 0
+    @ (cmd + i).b != 0
+        ? (p + i).b != (cmd + i).b
+            <- 0
+        ;
+        i <- i + 1
+    ;
+    tail.b <- (p + i).b
+    ? tail == 0 || tail == 32
+        <- 1
+    ;
+    <- 0
+\
+
+/cmd_peek
+    addr.l <- parse_hex (arg_ptr 1)
+    put_hex24 addr
+    puts ": "
+    i.l <- 0
+    @ i < 16
+        put_hex8 (addr + i).b
+        putc 32
+        i <- i + 1
+    ;
+    puts "\r\n"
+\
+
+/cmd_poke
+    addr.l <- parse_hex (arg_ptr 1)
+    val.b  <- parse_hex (arg_ptr 2)
+    (addr).b <- val
+    puts "Wrote "
+    put_hex8 val
+    puts " -> "
+    put_hex24 addr
+    puts "\r\n"
+\
+
+/cmd_fill
+    addr.l <- parse_hex (arg_ptr 1)
+    len.l  <- parse_hex (arg_ptr 2)
+    val.b  <- parse_hex (arg_ptr 3)
+    i.l <- 0
+    @ i < len
+        (addr + i).b <- val
+        i <- i + 1
+    ;
+    puts "Filled "
+    put_hex24 len
+    puts " bytes\r\n"
+\
+
+/cmd_vga
+    puts "Rendering 320x200 VGA test pattern...\r\n"
+    y.l <- 0
+    @ y < 200
+        row.l <- VRAM + (y * 320)
+        x.l <- 0
+        @ x < 320
+            color.b <- ((x >> 2) ^ (y >> 2))
+            (row + x).b <- color
+            x <- x + 1
+        ;
+        y <- y + 1
+    ;
+    puts "Done.\r\n"
+\
+
+/cmd_run
+    addr.l <- parse_hex (arg_ptr 1)
+    puts "Jumping to "
+    put_hex24 addr
+    puts "...\r\n"
+    call addr
+\
+
+/cmd_help
+    puts "SLAG OS Monitor Commands:\r\n"
+    puts "  peek <addr>            - dump 16 bytes at hex addr\r\n"
+    puts "  poke <addr> <val>      - write hex byte to addr\r\n"
+    puts "  fill <addr> <len> <v>  - fill memory range\r\n"
+    puts "  vga                    - write test gradient to VRAM\r\n"
+    puts "  run <addr>             - call subroutine at addr\r\n"
+    puts "  halt                   - halt 68000 CPU\r\n"
+\
+
+/main
+    puts "\r\n========================================\r\n"
+    puts "  UNIT-68 / SLAG OS v0.1 MONITOR\r\n"
+    puts "  Type 'help' for commands\r\n"
+    puts "========================================\r\n"
+
+    @ 1 == 1
+        puts "slag> "
+        readline
+
+        ? (skip_spaces LINE_BUF).b == 0
+            -- ignore blank line
+        ;
+        ? cmd_is "help"
+            cmd_help
+        ;
+        ? cmd_is "peek"
+            cmd_peek
+        ;
+        ? cmd_is "poke"
+            cmd_poke
+        ;
+        ? cmd_is "fill"
+            cmd_fill
+        ;
+        ? cmd_is "vga"
+            cmd_vga
+        ;
+        ? cmd_is "run"
+            cmd_run
+        ;
+        ? cmd_is "halt"
+            halt
+        ;
+    ;
+\

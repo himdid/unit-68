@@ -3,55 +3,101 @@ mod cpu;
 
 use bus::Unit68Bus;
 use cpu::{CpuError, M68k};
+use minifb::{Key, Scale, Window, WindowOptions};
+use std::io::{self, Read};
+use std::sync::mpsc;
+use std::thread;
+
+const VGA_WIDTH: usize = 320;
+const VGA_HEIGHT: usize = 200;
+const VGA_PIXELS: usize = VGA_WIDTH * VGA_HEIGHT;
+
+/// Convert an 8-bit RRRGGGBB byte into a 32-bit 0x00RRGGBB pixel for minifb
+#[inline]
+fn rgb332_to_argb(byte: u8) -> u32 {
+    let r3 = (byte >> 5) & 0x07;
+    let g3 = (byte >> 2) & 0x07;
+    let b2 = byte & 0x03;
+
+    let r = (r3 as u32 * 255) / 7;
+    let g = (g3 as u32 * 255) / 7;
+    let b = (b2 as u32 * 255) / 3;
+
+    (r << 16) | (g << 8) | b
+}
 
 fn main() {
+    let source = include_str!("../../../os/slag/boot.hum");
+    let rom = humc::compile_to_m68k_rom(source).expect("HUM compilation failed");
+
     let mut bus = Unit68Bus::new();
     let mut cpu = M68k::new();
-
-    // Build a 64 KB ROM image (simulates flashing the AT28C256 EEPROM pair)
-    let mut rom = vec![0u8; 64 * 1024];
-
-    // Reset Vectors at 0x000000 (SSP) and 0x000004 (PC) in Big-Endian
-    rom[0..4].copy_from_slice(&0x0010_0000u32.to_be_bytes());
-    rom[4..8].copy_from_slice(&0x0000_0400u32.to_be_bytes());
-
-    // Boot code at 0x000400:
-    //   LEA.L  $00000420, A0     ; 41F9 0000 0420
-    //   LEA.L  $00FF0002, A1     ; 43F9 00FF 0002
-    // loop:
-    //   MOVE.B (A0)+, (A1)       ; 1298  (dst_mode=010 (A1), src_mode=011 (A0)+)
-    //   BNE.S  loop (-4)         ; 66FC
-    //   STOP   #$2700            ; 4E72 2700
-    let boot_code: [u16; 10] = [
-        0x41F9, 0x0000, 0x0420,
-        0x43F9, 0x00FF, 0x0002,
-        0x1298,
-        0x66FC,
-        0x4E72, 0x2700,
-    ];
-
-    for (i, &word) in boot_code.iter().enumerate() {
-        let off = 0x0400 + i * 2;
-        rom[off..off + 2].copy_from_slice(&word.to_be_bytes());
-    }
-
-    let banner = b"UNIT-68 / SLAG OS BOOT OK\r\n\0";
-    rom[0x0420..0x0420 + banner.len()].copy_from_slice(banner);
 
     bus.load_rom(0, &rom);
     cpu.reset(&mut bus).expect("Reset failed");
 
-    loop {
-        match cpu.step(&mut bus) {
-            Ok(()) => {}
-            Err(CpuError::Halted) => {
-                println!("[CPU HALTED cleanly at PC=0x{:06X}]", cpu.pc);
-                break;
-            }
-            Err(err) => {
-                eprintln!("[CPU FAULT: {:?} at PC=0x{:06X}]", err, cpu.pc);
-                break;
+    // Non-blocking stdin thread feeding the emulated MC6850 ACIA RX FIFO
+    let (tx, rx) = mpsc::channel::<u8>();
+    thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0u8; 1];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(buf[0]).is_err() {
+                        break;
+                    }
+                }
             }
         }
+    });
+
+    // Live 320x200 VGA window (3x scaled to 960x600)
+    let mut window = Window::new(
+        "UNIT-68 VGA Display (320x200 @ 0xF00000)",
+        VGA_WIDTH,
+        VGA_HEIGHT,
+        WindowOptions {
+            scale: Scale::X4,
+            ..WindowOptions::default()
+        },
+    )
+    .expect("Failed to create VGA window");
+
+    // Cap host refresh at ~60 FPS (also paces the CPU loop cleanly)
+    window.set_target_fps(60);
+
+    let mut framebuffer = vec![0u32; VGA_PIXELS];
+
+    while window.is_open() && !window.is_key_down(Key::Escape) {
+        // Drain any pending host keystrokes into UART RX (0xFF0002)
+        while let Ok(byte) = rx.try_recv() {
+            bus.uart_rx.push_back(byte);
+        }
+
+        // Execute a frame's worth of 68000 instructions (~16,384 ops per 16.6ms frame)
+        for _ in 0..16_384 {
+            match cpu.step(&mut bus) {
+                Ok(()) => {}
+                Err(CpuError::Halted) => {
+                    println!("\r\n[CPU HALTED cleanly at PC=0x{:06X}]", cpu.pc);
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("\r\n[CPU FAULT: {:?} at PC=0x{:06X}]", err, cpu.pc);
+                    return;
+                }
+            }
+        }
+
+        // Blit 64,000 bytes from VRAM (0xF00000..0xF0F9FF) to window framebuffer
+        for (dst, &src) in framebuffer.iter_mut().zip(bus.vram[..VGA_PIXELS].iter()) {
+            *dst = rgb332_to_argb(src);
+        }
+
+        window
+            .update_with_buffer(&framebuffer, VGA_WIDTH, VGA_HEIGHT)
+            .expect("Failed to update VGA framebuffer");
     }
 }
