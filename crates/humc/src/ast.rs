@@ -39,6 +39,10 @@ pub enum Expr {
         target: String,
         args: Vec<Expr>,
     },
+    Syscall {
+        id: Box<Expr>,
+        args: Vec<Expr>,
+    },
     Binary {
         op: BinOp,
         lhs: Box<Expr>,
@@ -74,11 +78,12 @@ pub enum Stmt {
         target: String,
         args: Vec<Expr>,
     },
-    /// Return from routine (`<- expr` or bare `<-`)
+    Syscall {
+        id: Expr,
+        args: Vec<Expr>,
+    },
     Return(Option<Expr>),
-    /// Break out of innermost `@` loop (`brk`)
     Break,
-    /// Indirect JSR to raw address (`call 0x012000`)
     IndirectCall(Expr),
     Halt,
     Trap(u8),

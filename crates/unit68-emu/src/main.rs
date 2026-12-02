@@ -35,11 +35,8 @@ impl InputCallback for WindowKeySink {
     fn add_char(&mut self, uni_char: u32) {
         if let Ok(mut q) = self.queue.lock() {
             match uni_char {
-                // Enter / Return
                 0x0D | 0x0A => q.push(b'\r'),
-                // Backspace
                 0x08 | 0x7F => q.push(0x08),
-                // Printable ASCII
                 0x20..=0x7E => q.push(uni_char as u8),
                 _ => {}
             }
@@ -55,9 +52,15 @@ fn main() {
     let mut cpu = M68k::new();
 
     bus.load_rom(0, &rom);
+
+    // Compile standalone SRAM user app and preload at bus address 0x012000
+    let app_src = include_str!("../../../apps/hello.hum");
+    let app_bin = humc::compile_to_sram_bin(app_src, 0x012000).expect("App compilation failed");
+    bus.sram[0x2000..0x2000 + app_bin.len()].copy_from_slice(&app_bin);
+
     cpu.reset(&mut bus).expect("Reset failed");
 
-    // Non-blocking stdin thread (keeps PowerShell serial input working too)
+    // Non-blocking stdin thread
     let (tx, rx) = mpsc::channel::<u8>();
     thread::spawn(move || {
         let mut stdin = io::stdin();
@@ -74,7 +77,7 @@ fn main() {
         }
     });
 
-    // Live 320x200 VGA window (2x scaled to 640x400 for normal desktop font proportions)
+    // Live 320x200 VGA window (2x scaled to 640x400)
     let mut window = Window::new(
         "UNIT-68 VGA Display (320x200 @ 0xF00000)",
         VGA_WIDTH,
@@ -86,7 +89,6 @@ fn main() {
     )
     .expect("Failed to create VGA window");
 
-    // Attach direct keyboard callback to the VGA window
     let win_keys = Arc::new(Mutex::new(Vec::<u8>::new()));
     window.set_input_callback(Box::new(WindowKeySink {
         queue: Arc::clone(&win_keys),
@@ -97,19 +99,16 @@ fn main() {
     let mut framebuffer = vec![0u32; VGA_PIXELS];
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
-        // 1. Drain keystrokes typed directly into the VGA window
         if let Ok(mut q) = win_keys.lock() {
             for byte in q.drain(..) {
                 bus.uart_rx.push_back(byte);
             }
         }
 
-        // 2. Drain any keystrokes from the host terminal stdin
         while let Ok(byte) = rx.try_recv() {
             bus.uart_rx.push_back(byte);
         }
 
-        // 3. Execute a frame's worth of 68000 instructions
         for _ in 0..16_384 {
             match cpu.step(&mut bus) {
                 Ok(()) => {}
@@ -124,7 +123,6 @@ fn main() {
             }
         }
 
-        // 4. Blit 64,000 bytes from VRAM (0xF00000..0xF0F9FF) to window framebuffer
         for (dst, &src) in framebuffer.iter_mut().zip(bus.vram[..VGA_PIXELS].iter()) {
             *dst = rgb332_to_argb(src);
         }

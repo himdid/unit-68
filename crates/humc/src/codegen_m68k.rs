@@ -3,7 +3,6 @@ use crate::ast::{BinOp, Expr, Program, Routine, Stmt, Width};
 
 const FONT8X8_ROM_OFFSET: usize = 0xF000;
 
-/// 8x8 monochrome bitmap font for ASCII 0x20 (' ') through 0x7E ('~') (95 glyphs * 8 bytes)
 const FONT8X8_BASIC: [[u8; 8]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x20 ' '
     [0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00], // 0x21 '!'
@@ -103,7 +102,8 @@ const FONT8X8_BASIC: [[u8; 8]; 95] = [
 ];
 
 pub struct M68kEmitter {
-    rom: Vec<u8>,
+    buf: Vec<u8>,
+    base_addr: u32,
     cursor: usize,
     consts: HashMap<String, u32>,
     labels: HashMap<String, usize>,
@@ -117,7 +117,8 @@ pub struct M68kEmitter {
 impl M68kEmitter {
     pub fn new() -> Self {
         Self {
-            rom: vec![0u8; 64 * 1024],
+            buf: vec![0u8; 64 * 1024],
+            base_addr: 0x0000_0000,
             cursor: 0x0400,
             consts: HashMap::new(),
             labels: HashMap::new(),
@@ -136,12 +137,12 @@ impl M68kEmitter {
     }
 
     fn emit_u16(&mut self, word: u16) {
-        self.rom[self.cursor..self.cursor + 2].copy_from_slice(&word.to_be_bytes());
+        self.buf[self.cursor..self.cursor + 2].copy_from_slice(&word.to_be_bytes());
         self.cursor += 2;
     }
 
     fn emit_u32(&mut self, long: u32) {
-        self.rom[self.cursor..self.cursor + 4].copy_from_slice(&long.to_be_bytes());
+        self.buf[self.cursor..self.cursor + 4].copy_from_slice(&long.to_be_bytes());
         self.cursor += 4;
     }
 
@@ -150,13 +151,19 @@ impl M68kEmitter {
     }
 
     pub fn compile(mut self, prog: &Program) -> Result<Vec<u8>, String> {
+        self.base_addr = 0x0000_0000;
         for c in &prog.consts {
             self.consts.insert(c.name.clone(), c.val);
         }
 
-        // Vector table: SSP = 0x00100000, Initial PC = 0x000400
-        self.rom[0..4].copy_from_slice(&0x0010_0000u32.to_be_bytes());
-        self.rom[4..8].copy_from_slice(&0x0000_0400u32.to_be_bytes());
+        // Vector 0: SSP = 0x00100000, Vector 1: Initial PC = 0x000400
+        self.buf[0..4].copy_from_slice(&0x0010_0000u32.to_be_bytes());
+        self.buf[4..8].copy_from_slice(&0x0000_0400u32.to_be_bytes());
+
+        // Vector 32 (0x000080): TRAP #0 Kernel Syscall Handler
+        if prog.routines.iter().any(|r| r.name == "slag_syscall") {
+            self.fixups.push((0x0080, "__hum_trap0_entry".to_string(), false));
+        }
 
         // Boot stub at 0x000400: JSR fn_main; STOP #$2700
         self.emit_u16(0x4EB9);
@@ -165,54 +172,109 @@ impl M68kEmitter {
         self.emit_u16(0x4E72);
         self.emit_u16(0x2700);
 
+        if prog.routines.iter().any(|r| r.name == "slag_syscall") {
+            self.mark_label("__hum_trap0_entry");
+            // MOVEM.L D1-D7/A0-A6, -(A7) -> 0x48E7 0x7FFE
+            self.emit_u16(0x48E7);
+            self.emit_u16(0x7FFE);
+            // Push args right-to-left: D3, D2, D1, D0
+            self.emit_u16(0x2F03);
+            self.emit_u16(0x2F02);
+            self.emit_u16(0x2F01);
+            self.emit_u16(0x2F00);
+            // JSR fn_slag_syscall
+            self.emit_u16(0x4EB9);
+            self.fixups.push((self.cursor, "fn_slag_syscall".to_string(), false));
+            self.emit_u32(0);
+            // ADDA.L #16, A7
+            self.emit_u16(0xDFFC);
+            self.emit_u32(16);
+            // MOVEM.L (A7)+, D1-D7/A0-A6 -> 0x4CDF 0x7FFE (leaves return value in D0!)
+            self.emit_u16(0x4CDF);
+            self.emit_u16(0x7FFE);
+            // RTE -> 0x4E73
+            self.emit_u16(0x4E73);
+        }
+
         for routine in &prog.routines {
             self.compile_routine(routine)?;
         }
 
-        for (label, bytes) in self.string_pool.clone() {
-            if self.cursor & 1 != 0 {
-                self.rom[self.cursor] = 0;
-                self.cursor += 1;
-            }
-            self.mark_label(&label);
-            for &b in &bytes {
-                self.rom[self.cursor] = b;
-                self.cursor += 1;
-            }
-            self.rom[self.cursor] = 0;
-            self.cursor += 1;
-        }
-        if self.cursor & 1 != 0 {
-            self.rom[self.cursor] = 0;
-            self.cursor += 1;
-        }
+        self.emit_string_pool();
 
         if self.cursor > FONT8X8_ROM_OFFSET {
             return Err("Code/strings overflowed into FONT8X8 ROM area (0xF000)".to_string());
         }
         for (glyph_idx, glyph) in FONT8X8_BASIC.iter().enumerate() {
             let base = FONT8X8_ROM_OFFSET + glyph_idx * 8;
-            self.rom[base..base + 8].copy_from_slice(glyph);
+            self.buf[base..base + 8].copy_from_slice(glyph);
         }
 
+        self.resolve_fixups()?;
+        Ok(self.buf)
+    }
+
+    pub fn compile_user_bin(mut self, prog: &Program, base_addr: u32) -> Result<Vec<u8>, String> {
+        self.base_addr = base_addr;
+        self.cursor = 0;
+        for c in &prog.consts {
+            self.consts.insert(c.name.clone(), c.val);
+        }
+
+        // Entry stub at base_addr: JSR fn_main; RTS
+        self.emit_u16(0x4EB9);
+        self.fixups.push((self.cursor, "fn_main".to_string(), false));
+        self.emit_u32(0);
+        self.emit_u16(0x4E75);
+
+        for routine in &prog.routines {
+            self.compile_routine(routine)?;
+        }
+
+        self.emit_string_pool();
+        self.resolve_fixups()?;
+        Ok(self.buf[..self.cursor].to_vec())
+    }
+
+    fn emit_string_pool(&mut self) {
+        for (label, bytes) in self.string_pool.clone() {
+            if self.cursor & 1 != 0 {
+                self.buf[self.cursor] = 0;
+                self.cursor += 1;
+            }
+            self.mark_label(&label);
+            for &b in &bytes {
+                self.buf[self.cursor] = b;
+                self.cursor += 1;
+            }
+            self.buf[self.cursor] = 0;
+            self.cursor += 1;
+        }
+        if self.cursor & 1 != 0 {
+            self.buf[self.cursor] = 0;
+            self.cursor += 1;
+        }
+    }
+
+    fn resolve_fixups(&mut self) -> Result<(), String> {
         for (patch_off, label, is_rel16) in &self.fixups {
-            let &target = self
+            let &target_off = self
                 .labels
                 .get(label)
                 .ok_or_else(|| format!("Undefined routine or label '{}'", label))?;
 
             if *is_rel16 {
-                let disp = (target as i32) - (*patch_off as i32);
+                let disp = (target_off as i32) - (*patch_off as i32);
                 if !(-32768..=32767).contains(&disp) {
                     return Err(format!("Branch displacement out of 16-bit range for '{}'", label));
                 }
-                self.rom[*patch_off..*patch_off + 2].copy_from_slice(&(disp as i16).to_be_bytes());
+                self.buf[*patch_off..*patch_off + 2].copy_from_slice(&(disp as i16).to_be_bytes());
             } else {
-                self.rom[*patch_off..*patch_off + 4].copy_from_slice(&(target as u32).to_be_bytes());
+                let abs_addr = self.base_addr + (target_off as u32);
+                self.buf[*patch_off..*patch_off + 4].copy_from_slice(&abs_addr.to_be_bytes());
             }
         }
-
-        Ok(self.rom)
+        Ok(())
     }
 
     fn compile_routine(&mut self, routine: &Routine) -> Result<(), String> {
@@ -228,7 +290,6 @@ impl M68kEmitter {
         let mut local_bytes: i16 = 0;
         Self::collect_locals(&routine.body, &mut slots, &mut local_bytes);
 
-        // LINK A6, #-local_bytes
         self.emit_u16(0x4E56);
         self.emit_u16((-local_bytes) as u16);
 
@@ -237,7 +298,6 @@ impl M68kEmitter {
         }
 
         self.mark_label(&epilogue_lbl);
-        // UNLK A6; RTS
         self.emit_u16(0x4E5E);
         self.emit_u16(0x4E75);
         Ok(())
@@ -263,16 +323,36 @@ impl M68kEmitter {
     fn emit_call(&mut self, target: &str, args: &[Expr], slots: &HashMap<String, i16>) -> Result<(), String> {
         for arg in args.iter().rev() {
             self.compile_expr(arg, slots)?;
-            self.emit_u16(0x2F00); // MOVE.L D0, -(A7)
+            self.emit_u16(0x2F00);
         }
-        self.emit_u16(0x4EB9); // JSR fn_<target>
+        self.emit_u16(0x4EB9);
         self.fixups.push((self.cursor, format!("fn_{}", target), false));
         self.emit_u32(0);
 
         if !args.is_empty() {
-            self.emit_u16(0xDFFC); // ADDA.L #imm32, A7
+            self.emit_u16(0xDFFC);
             self.emit_u32((args.len() * 4) as u32);
         }
+        Ok(())
+    }
+
+    fn emit_syscall(&mut self, id: &Expr, args: &[Expr], slots: &HashMap<String, i16>) -> Result<(), String> {
+        let count = args.len().min(3);
+        for arg in &args[..count] {
+            self.compile_expr(arg, slots)?;
+            self.emit_u16(0x2F00);
+        }
+        self.compile_expr(id, slots)?;
+        for idx in (0..count).rev() {
+            let pop_op = match idx {
+                0 => 0x221F,
+                1 => 0x241F,
+                2 => 0x261F,
+                _ => unreachable!(),
+            };
+            self.emit_u16(pop_op);
+        }
+        self.emit_u16(0x4E40);
         Ok(())
     }
 
@@ -282,101 +362,84 @@ impl M68kEmitter {
                 self.emit_u16(0x4E72);
                 self.emit_u16(0x2700);
             }
-
             Stmt::Trap(vec) => {
                 self.emit_u16(0x4E40 | (*vec as u16 & 0x0F));
             }
-
+            Stmt::Syscall { id, args } => {
+                self.emit_syscall(id, args, slots)?;
+            }
             Stmt::Return(opt_expr) => {
                 if let Some(expr) = opt_expr {
-                    self.compile_expr(expr, slots)?; // leaves return value in D0
+                    self.compile_expr(expr, slots)?;
                 }
-                // BRA.W epilogue
                 self.emit_u16(0x6000);
                 self.fixups.push((self.cursor, self.current_epilogue_label.clone(), true));
                 self.emit_u16(0);
             }
-
             Stmt::Break => {
                 let end_lbl = self
                     .loop_break_stack
                     .last()
                     .ok_or_else(|| "'brk' used outside of a '@' loop".to_string())?
                     .clone();
-                // BRA.W end_lbl
                 self.emit_u16(0x6000);
                 self.fixups.push((self.cursor, end_lbl, true));
                 self.emit_u16(0);
             }
-
             Stmt::IndirectCall(addr_expr) => {
                 self.compile_expr(addr_expr, slots)?;
-                self.emit_u16(0x2040); // MOVEA.L D0, A0
-                self.emit_u16(0x4E90); // JSR (A0)
+                self.emit_u16(0x2040);
+                self.emit_u16(0x4E90);
             }
-
             Stmt::SlotDecl { name, init, .. } | Stmt::Assign { name, val: init } => {
                 self.compile_expr(init, slots)?;
-                let &off = slots
-                    .get(name)
-                    .ok_or_else(|| format!("Unknown slot '{}'", name))?;
-                self.emit_u16(0x2D40); // MOVE.L D0, d16(A6)
+                let &off = slots.get(name).ok_or_else(|| format!("Unknown slot '{}'", name))?;
+                self.emit_u16(0x2D40);
                 self.emit_u16(off as u16);
             }
-
             Stmt::BusWrite { addr, width, val } => {
                 self.compile_expr(val, slots)?;
-                self.emit_u16(0x2F00); // MOVE.L D0, -(A7)
-
+                self.emit_u16(0x2F00);
                 self.compile_expr(addr, slots)?;
-                self.emit_u16(0x2040); // MOVEA.L D0, A0
-                self.emit_u16(0x201F); // MOVE.L (A7)+, D0
-
+                self.emit_u16(0x2040);
+                self.emit_u16(0x201F);
                 match width {
-                    Width::Byte => self.emit_u16(0x1080), // MOVE.B D0, (A0)
-                    Width::Word => self.emit_u16(0x3080), // MOVE.W D0, (A0)
-                    Width::Long => self.emit_u16(0x2080), // MOVE.L D0, (A0)
+                    Width::Byte => self.emit_u16(0x1080),
+                    Width::Word => self.emit_u16(0x3080),
+                    Width::Long => self.emit_u16(0x2080),
                 }
             }
-
             Stmt::Cond { cond, body } => {
                 let end_lbl = self.fresh_label("endif");
                 self.compile_expr(cond, slots)?;
-                self.emit_u16(0x4A80); // TST.L D0
-                self.emit_u16(0x6700); // BEQ.W end_lbl
+                self.emit_u16(0x4A80);
+                self.emit_u16(0x6700);
                 self.fixups.push((self.cursor, end_lbl.clone(), true));
                 self.emit_u16(0);
-
                 for s in body {
                     self.compile_stmt(s, slots)?;
                 }
                 self.mark_label(&end_lbl);
             }
-
             Stmt::Loop { cond, body } => {
                 let top_lbl = self.fresh_label("loop");
                 let end_lbl = self.fresh_label("endloop");
                 self.loop_break_stack.push(end_lbl.clone());
-
                 self.mark_label(&top_lbl);
                 self.compile_expr(cond, slots)?;
-                self.emit_u16(0x4A80); // TST.L D0
-                self.emit_u16(0x6700); // BEQ.W end_lbl
+                self.emit_u16(0x4A80);
+                self.emit_u16(0x6700);
                 self.fixups.push((self.cursor, end_lbl.clone(), true));
                 self.emit_u16(0);
-
                 for s in body {
                     self.compile_stmt(s, slots)?;
                 }
-
-                self.emit_u16(0x6000); // BRA.W top_lbl
+                self.emit_u16(0x6000);
                 self.fixups.push((self.cursor, top_lbl, true));
                 self.emit_u16(0);
-
                 self.mark_label(&end_lbl);
                 self.loop_break_stack.pop();
             }
-
             Stmt::Call { target, args } => {
                 self.emit_call(target, args, slots)?;
             }
@@ -390,90 +453,84 @@ impl M68kEmitter {
                 self.emit_u16(0x203C);
                 self.emit_u32(*v);
             }
-
             Expr::Char(c) => {
                 self.emit_u16(0x7000 | (*c as u16));
             }
-
             Expr::Str(bytes) => {
                 let lbl = self.fresh_label("str");
                 self.string_pool.push((lbl.clone(), bytes.clone()));
-                self.emit_u16(0x41F9); // LEA.L lbl, A0
+                self.emit_u16(0x41F9);
                 self.fixups.push((self.cursor, lbl, false));
                 self.emit_u32(0);
-                self.emit_u16(0x2008); // MOVE.L A0, D0
+                self.emit_u16(0x2008);
             }
-
             Expr::Ident(name) => {
                 if let Some(&val) = self.consts.get(name) {
                     self.emit_u16(0x203C);
                     self.emit_u32(val);
                 } else if let Some(&off) = slots.get(name) {
-                    self.emit_u16(0x202E); // MOVE.L d16(A6), D0
+                    self.emit_u16(0x202E);
                     self.emit_u16(off as u16);
                 } else {
                     return Err(format!("Undefined identifier '{}'", name));
                 }
             }
-
             Expr::Call { target, args } => {
-                // Result is returned in D0
                 self.emit_call(target, args, slots)?;
             }
-
+            Expr::Syscall { id, args } => {
+                self.emit_syscall(id, args, slots)?;
+            }
             Expr::Deref { addr, width } => {
                 self.compile_expr(addr, slots)?;
-                self.emit_u16(0x2040); // MOVEA.L D0, A0
-                self.emit_u16(0x7000); // MOVEQ #0, D0
+                self.emit_u16(0x2040);
+                self.emit_u16(0x7000);
                 match width {
-                    Width::Byte => self.emit_u16(0x1010), // MOVE.B (A0), D0
-                    Width::Word => self.emit_u16(0x3010), // MOVE.W (A0), D0
-                    Width::Long => self.emit_u16(0x2010), // MOVE.L (A0), D0
+                    Width::Byte => self.emit_u16(0x1010),
+                    Width::Word => self.emit_u16(0x3010),
+                    Width::Long => self.emit_u16(0x2010),
                 }
             }
-
             Expr::Binary { op, lhs, rhs } => {
                 self.compile_expr(lhs, slots)?;
-                self.emit_u16(0x2F00); // MOVE.L D0, -(A7)
-
+                self.emit_u16(0x2F00);
                 self.compile_expr(rhs, slots)?;
-                self.emit_u16(0x2200); // MOVE.L D0, D1
-                self.emit_u16(0x201F); // MOVE.L (A7)+, D0
-
+                self.emit_u16(0x2200);
+                self.emit_u16(0x201F);
                 match op {
-                    BinOp::Add    => self.emit_u16(0xD081), // ADD.L D1, D0
-                    BinOp::Sub    => self.emit_u16(0x9081), // SUB.L D1, D0
-                    BinOp::Mul    => self.emit_u16(0xC1C1), // MULS.W D1, D0
-                    BinOp::BitAnd => self.emit_u16(0xC081), // AND.L D1, D0
-                    BinOp::BitOr  => self.emit_u16(0x8081), // OR.L D1, D0
-                    BinOp::BitXor => self.emit_u16(0xB380), // EOR.L D1, D0
-                    BinOp::Shl    => self.emit_u16(0xE3A8), // LSL.L D1, D0
-                    BinOp::Shr    => self.emit_u16(0xE2A8), // LSR.L D1, D0
+                    BinOp::Add    => self.emit_u16(0xD081),
+                    BinOp::Sub    => self.emit_u16(0x9081),
+                    BinOp::Mul    => self.emit_u16(0xC1C1),
+                    BinOp::BitAnd => self.emit_u16(0xC081),
+                    BinOp::BitOr  => self.emit_u16(0x8081),
+                    BinOp::BitXor => self.emit_u16(0xB380),
+                    BinOp::Shl    => self.emit_u16(0xE3A8),
+                    BinOp::Shr    => self.emit_u16(0xE2A8),
                     BinOp::LogAnd => {
-                        self.emit_u16(0x4A80); // TST.L D0
-                        self.emit_u16(0x6708); // BEQ.S +8 (to false)
-                        self.emit_u16(0x4A81); // TST.L D1
-                        self.emit_u16(0x6704); // BEQ.S +4 (to false)
-                        self.emit_u16(0x7001); // MOVEQ #1, D0
-                        self.emit_u16(0x6002); // BRA.S +2
-                        self.emit_u16(0x7000); // MOVEQ #0, D0
+                        self.emit_u16(0x4A80);
+                        self.emit_u16(0x6708);
+                        self.emit_u16(0x4A81);
+                        self.emit_u16(0x6704);
+                        self.emit_u16(0x7001);
+                        self.emit_u16(0x6002);
+                        self.emit_u16(0x7000);
                     }
                     BinOp::LogOr => {
-                        self.emit_u16(0x8081); // OR.L D1, D0
-                        self.emit_u16(0x6704); // BEQ.S +4 (to false)
-                        self.emit_u16(0x7001); // MOVEQ #1, D0
-                        self.emit_u16(0x6002); // BRA.S +2
-                        self.emit_u16(0x7000); // MOVEQ #0, D0
+                        self.emit_u16(0x8081);
+                        self.emit_u16(0x6704);
+                        self.emit_u16(0x7001);
+                        self.emit_u16(0x6002);
+                        self.emit_u16(0x7000);
                     }
                     BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => {
-                        self.emit_u16(0xB081); // CMP.L D1, D0
+                        self.emit_u16(0xB081);
                         let branch_op = match op {
-                            BinOp::Eq    => 0x6704, // BEQ.S +4
-                            BinOp::NotEq => 0x6604, // BNE.S +4
-                            BinOp::Lt    => 0x6D04, // BLT.S +4
-                            BinOp::Gt    => 0x6E04, // BGT.S +4
-                            BinOp::LtEq  => 0x6F04, // BLE.S +4
-                            BinOp::GtEq  => 0x6C04, // BGE.S +4
+                            BinOp::Eq    => 0x6704,
+                            BinOp::NotEq => 0x6604,
+                            BinOp::Lt    => 0x6D04,
+                            BinOp::Gt    => 0x6E04,
+                            BinOp::LtEq  => 0x6F04,
+                            BinOp::GtEq  => 0x6C04,
                             _ => unreachable!(),
                         };
                         self.emit_u16(branch_op);

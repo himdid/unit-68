@@ -1,5 +1,5 @@
 -- os/slag/boot.hum --
--- SLAG OS v0.2 Interactive Monitor & 40x25 VGA Text Console for UNIT-68
+-- SLAG OS v0.3 Kernel (TRAP #0 Syscalls), VGA Text Console & Monitor
 
 UART_STAT = 0xFF0000
 UART_DATA = 0xFF0002
@@ -12,7 +12,6 @@ CUR_Y     = 0x010104
 FG_COLOR  = 0x010108
 BG_COLOR  = 0x01010C
 
--- Clear 320x200 VGA framebuffer to BG_COLOR and reset cursor to (0, 0)
 /vga_clear
     bg.b <- BG_COLOR.b
     i.l <- 0
@@ -24,7 +23,6 @@ BG_COLOR  = 0x01010C
     CUR_Y.l <- 0
 \
 
--- Scroll the 40x25 text console up by one 8-pixel character row
 /vga_scroll
     dst.l <- VRAM
     src.l <- VRAM + 2560
@@ -41,7 +39,6 @@ BG_COLOR  = 0x01010C
     ;
 \
 
--- Draw a single 8x8 glyph at text cell (col, row)
 /vga_draw_glyph ch.b col.l row.l
     idx.l <- ch - 32
     ? ch < 32 || ch > 126
@@ -71,7 +68,6 @@ BG_COLOR  = 0x01010C
     ;
 \
 
--- Output character to VGA 40x25 text console
 /vga_putc ch.b
     cx.l <- CUR_X.l
     cy.l <- CUR_Y.l
@@ -112,7 +108,6 @@ BG_COLOR  = 0x01010C
     CUR_Y.l <- cy
 \
 
--- Dual console output: writes to both MC6850 UART and VGA display
 /putc ch.b
     UART_DATA.b <- ch
     vga_putc ch
@@ -308,14 +303,43 @@ BG_COLOR  = 0x01010C
     puts " halt                 stop CPU\r\n"
 \
 
+-- Kernel TRAP #0 Syscall Dispatcher:
+--   id 0: putc(a1 = char)
+--   id 1: puts(a1 = str_addr)
+--   id 2: getc() -> char
+--   id 3: vga_clear()
+--   id 4: vga_pixel(a1 = x, a2 = y, a3 = color)
+/slag_syscall id.l a1.l a2.l a3.l
+    ? id == 0
+        putc a1
+        <- 0
+    ;
+    ? id == 1
+        puts a1
+        <- 0
+    ;
+    ? id == 2
+        <- getc
+    ;
+    ? id == 3
+        vga_clear
+        <- 0
+    ;
+    ? id == 4
+        (VRAM + (a2 * 320) + a1).b <- a3
+        <- 0
+    ;
+    <- 0
+\
+
 /main
     FG_COLOR.b <- 0x76
     BG_COLOR.b <- 0x24
     vga_clear
 
     puts "======================================\r\n"
-    puts "  UNIT-68 / SLAG OS v0.2\r\n"
-    puts "  40x25 VGA + SERIAL MONITOR\r\n"
+    puts "  UNIT-68 / SLAG OS v0.3\r\n"
+    puts "  TRAP #0 KERNEL + VGA MONITOR\r\n"
     puts "======================================\r\n"
 
     @ 1 == 1

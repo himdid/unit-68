@@ -16,3 +16,13 @@ pub fn compile_to_m68k_rom(source: &str) -> Result<Vec<u8>, String> {
     let emitter = M68kEmitter::new();
     emitter.compile(&program)
 }
+
+/// Compiles HUM source code into a relocatable flat binary linked at `base_addr` (e.g. 0x012000)
+pub fn compile_to_sram_bin(source: &str, base_addr: u32) -> Result<Vec<u8>, String> {
+    let mut lexer = Lexer::new(source);
+    let tokens = lexer.tokenize()?;
+    let mut parser = Parser::new(tokens);
+    let program = parser.parse_program()?;
+    let emitter = M68kEmitter::new();
+    emitter.compile_user_bin(&program, base_addr)
+}

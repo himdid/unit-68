@@ -15,6 +15,7 @@ pub enum TokenKind {
     // Hardware & Control Verbs
     Halt,       // halt
     Trap,       // trap <0..15>
+    Syscall,    // syscall <id> [a1] [a2] [a3]
     Brk,        // brk (break out of @ loop)
     Call,       // call <addr> (indirect JSR to raw address)
 
@@ -308,10 +309,11 @@ impl<'a> Lexer<'a> {
                     }
                     let word = std::str::from_utf8(&self.src[start..self.pos]).unwrap();
                     match word {
-                        "halt" => TokenKind::Halt,
-                        "trap" => TokenKind::Trap,
-                        "brk"  => TokenKind::Brk,
-                        "call" => TokenKind::Call,
+                        "halt"    => TokenKind::Halt,
+                        "trap"    => TokenKind::Trap,
+                        "syscall" => TokenKind::Syscall,
+                        "brk"     => TokenKind::Brk,
+                        "call"    => TokenKind::Call,
                         _ => TokenKind::Ident(word.to_string()),
                     }
                 }

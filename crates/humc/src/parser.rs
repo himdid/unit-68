@@ -10,7 +10,6 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        // Pre-scan routine names (`/name`) so expression parsing distinguishes routine calls from slot reads
         let mut routine_names = HashSet::new();
         for i in 0..tokens.len().saturating_sub(1) {
             if tokens[i].kind == TokenKind::Slash {
@@ -109,7 +108,7 @@ impl Parser {
             }
             body.push(self.parse_stmt()?);
         }
-        self.advance(); // consume '\'
+        self.advance();
 
         Ok(Routine { name, params, body })
     }
@@ -137,13 +136,27 @@ impl Parser {
                 }
             }
 
+            TokenKind::Syscall => {
+                self.advance();
+                let id = self.parse_primary()?;
+                let mut args = Vec::new();
+                while self.peek().line == line
+                    && !matches!(
+                        self.peek().kind,
+                        TokenKind::Semicolon | TokenKind::Backslash | TokenKind::Eof
+                    )
+                {
+                    args.push(self.parse_primary()?);
+                }
+                Ok(Stmt::Syscall { id, args })
+            }
+
             TokenKind::Call => {
                 self.advance();
                 let target = self.parse_expr()?;
                 Ok(Stmt::IndirectCall(target))
             }
 
-            // Return statement: `<- expr` or bare `<-`
             TokenKind::LeftArrow => {
                 self.advance();
                 if self.peek().line == line
@@ -191,7 +204,7 @@ impl Parser {
                 let lhs = self.parse_primary()?;
                 match lhs {
                     Expr::Deref { addr, width } => {
-                        if self.peek().kind != TokenKind::LeftArrow {
+                        if self.peek().line != line || self.peek().kind != TokenKind::LeftArrow {
                             return Err(format!("Line {}: expected '<-' after bus target", line));
                         }
                         self.advance();
@@ -210,7 +223,7 @@ impl Parser {
                 };
 
                 if let Some(width) = self.parse_width() {
-                    if self.peek().kind != TokenKind::LeftArrow {
+                    if self.peek().line != line || self.peek().kind != TokenKind::LeftArrow {
                         return Err(format!("Line {}: expected '<-' after '{}.*'", line, name));
                     }
                     self.advance();
@@ -221,7 +234,7 @@ impl Parser {
                     } else {
                         Ok(Stmt::SlotDecl { name, width, init: rhs })
                     }
-                } else if self.peek().kind == TokenKind::LeftArrow {
+                } else if self.peek().line == line && self.peek().kind == TokenKind::LeftArrow {
                     self.advance();
                     let val = self.parse_expr()?;
                     Ok(Stmt::Assign { name, val })
@@ -326,9 +339,25 @@ impl Parser {
             TokenKind::IntLit(v) => Expr::Int(v),
             TokenKind::CharLit(c) => Expr::Char(c),
             TokenKind::StrLit(bytes) => Expr::Str(bytes),
+            TokenKind::Syscall => {
+                let id = self.parse_primary()?;
+                let mut args = Vec::new();
+                while self.peek().line == tok.line
+                    && matches!(
+                        self.peek().kind,
+                        TokenKind::IntLit(_)
+                            | TokenKind::CharLit(_)
+                            | TokenKind::StrLit(_)
+                            | TokenKind::Ident(_)
+                            | TokenKind::LParen
+                    )
+                {
+                    args.push(self.parse_primary()?);
+                }
+                Expr::Syscall { id: Box::new(id), args }
+            }
             TokenKind::Ident(s) => {
                 if self.routine_names.contains(&s) {
-                    // Routine call inside an expression (e.g. `ch.b <- getc` or `v.l <- parse_hex buf`)
                     let mut args = Vec::new();
                     while self.peek().line == tok.line
                         && matches!(
