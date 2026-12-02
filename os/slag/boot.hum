@@ -1,13 +1,121 @@
 -- os/slag/boot.hum --
--- SLAG OS v0.1 Interactive Serial Monitor for UNIT-68
+-- SLAG OS v0.2 Interactive Monitor & 40x25 VGA Text Console for UNIT-68
 
 UART_STAT = 0xFF0000
 UART_DATA = 0xFF0002
 VRAM      = 0xF00000
-LINE_BUF  = 0x010000
+FONT_BASE = 0x00F000
 
+LINE_BUF  = 0x010000
+CUR_X     = 0x010100
+CUR_Y     = 0x010104
+FG_COLOR  = 0x010108
+BG_COLOR  = 0x01010C
+
+-- Clear 320x200 VGA framebuffer to BG_COLOR and reset cursor to (0, 0)
+/vga_clear
+    bg.b <- BG_COLOR.b
+    i.l <- 0
+    @ i < 64000
+        (VRAM + i).b <- bg
+        i <- i + 1
+    ;
+    CUR_X.l <- 0
+    CUR_Y.l <- 0
+\
+
+-- Scroll the 40x25 text console up by one 8-pixel character row
+/vga_scroll
+    dst.l <- VRAM
+    src.l <- VRAM + 2560
+    i.l <- 0
+    @ i < 61440
+        (dst + i).b <- (src + i).b
+        i <- i + 1
+    ;
+    bg.b <- BG_COLOR.b
+    j.l <- 61440
+    @ j < 64000
+        (VRAM + j).b <- bg
+        j <- j + 1
+    ;
+\
+
+-- Draw a single 8x8 glyph at text cell (col, row)
+/vga_draw_glyph ch.b col.l row.l
+    idx.l <- ch - 32
+    ? ch < 32 || ch > 126
+        idx <- 0
+    ;
+    glyph.l <- FONT_BASE + (idx * 8)
+    fg.b <- FG_COLOR.b
+    bg.b <- BG_COLOR.b
+
+    py.l <- 0
+    @ py < 8
+        bits.b <- (glyph + py).b
+        y.l <- (row * 8) + py
+        row_addr.l <- VRAM + (y * 320) + (col * 8)
+        px.l <- 0
+        @ px < 8
+            mask.b <- 1 << px
+            ? (bits & mask) != 0
+                (row_addr + px).b <- fg
+            ;
+            ? (bits & mask) == 0
+                (row_addr + px).b <- bg
+            ;
+            px <- px + 1
+        ;
+        py <- py + 1
+    ;
+\
+
+-- Output character to VGA 40x25 text console
+/vga_putc ch.b
+    cx.l <- CUR_X.l
+    cy.l <- CUR_Y.l
+
+    ? ch == 13
+        CUR_X.l <- 0
+        <-
+    ;
+    ? ch == 10
+        cy <- cy + 1
+        ? cy >= 25
+            vga_scroll
+            cy <- 24
+        ;
+        CUR_Y.l <- cy
+        <-
+    ;
+    ? ch == 8
+        ? cx > 0
+            cx <- cx - 1
+            CUR_X.l <- cx
+            vga_draw_glyph 32 cx cy
+        ;
+        <-
+    ;
+
+    vga_draw_glyph ch cx cy
+    cx <- cx + 1
+    ? cx >= 40
+        cx <- 0
+        cy <- cy + 1
+        ? cy >= 25
+            vga_scroll
+            cy <- 24
+        ;
+    ;
+    CUR_X.l <- cx
+    CUR_Y.l <- cy
+\
+
+-- Dual console output: writes to both MC6850 UART and VGA display
 /putc ch.b
     UART_DATA.b <- ch
+    vga_putc ch
 \
 
 /puts str.l
@@ -18,14 +126,12 @@ LINE_BUF  = 0x010000
     ;
 \
 
--- Blocking read of 1 byte from MC6850 UART RX (polls status bit 0)
 /getc
     @ (UART_STAT.b & 1) == 0
     ;
     <- UART_DATA.b
 \
 
--- Print single hex nibble (0..15)
 /put_nib n.b
     v.b <- n & 15
     ? v < 10
@@ -35,20 +141,17 @@ LINE_BUF  = 0x010000
     putc (v + 55)
 \
 
--- Print 8-bit hex byte
 /put_hex8 val.b
     put_nib (val >> 4)
     put_nib val
 \
 
--- Print 24-bit hex address
 /put_hex24 addr.l
     put_hex8 (addr >> 16)
     put_hex8 (addr >> 8)
     put_hex8 addr
 \
 
--- Read a line into LINE_BUF, echo characters, null-terminate
 /readline
     pos.l <- 0
     @ 1 == 1
@@ -73,7 +176,6 @@ LINE_BUF  = 0x010000
     ;
 \
 
--- Advance cursor past spaces in LINE_BUF
 /skip_spaces ptr.l
     p.l <- ptr
     @ (p).b == 32
@@ -82,7 +184,6 @@ LINE_BUF  = 0x010000
     <- p
 \
 
--- Parse hex number starting at `ptr` until space or NUL
 /parse_hex ptr.l
     p.l <- skip_spaces ptr
     acc.l <- 0
@@ -107,7 +208,6 @@ LINE_BUF  = 0x010000
     <- acc
 \
 
--- Return pointer to the N-th space-separated token (0 = command, 1 = arg1, ...)
 /arg_ptr idx.l
     p.l <- skip_spaces LINE_BUF
     cur.l <- 0
@@ -121,7 +221,6 @@ LINE_BUF  = 0x010000
     <- p
 \
 
--- Check if command at LINE_BUF starts with `cmd` (followed by space or NUL)
 /cmd_is cmd.l
     p.l <- skip_spaces LINE_BUF
     i.l <- 0
@@ -143,7 +242,7 @@ LINE_BUF  = 0x010000
     put_hex24 addr
     puts ": "
     i.l <- 0
-    @ i < 16
+    @ i < 8
         put_hex8 (addr + i).b
         putc 32
         i <- i + 1
@@ -155,10 +254,10 @@ LINE_BUF  = 0x010000
     addr.l <- parse_hex (arg_ptr 1)
     val.b  <- parse_hex (arg_ptr 2)
     (addr).b <- val
-    puts "Wrote "
-    put_hex8 val
-    puts " -> "
+    puts "OK "
     put_hex24 addr
+    puts " <- "
+    put_hex8 val
     puts "\r\n"
 \
 
@@ -171,13 +270,12 @@ LINE_BUF  = 0x010000
         (addr + i).b <- val
         i <- i + 1
     ;
-    puts "Filled "
+    puts "FILLED "
     put_hex24 len
-    puts " bytes\r\n"
+    puts " BYTES\r\n"
 \
 
 /cmd_vga
-    puts "Rendering 320x200 VGA test pattern...\r\n"
     y.l <- 0
     @ y < 200
         row.l <- VRAM + (y * 320)
@@ -189,42 +287,48 @@ LINE_BUF  = 0x010000
         ;
         y <- y + 1
     ;
-    puts "Done.\r\n"
 \
 
 /cmd_run
     addr.l <- parse_hex (arg_ptr 1)
-    puts "Jumping to "
+    puts "JSR "
     put_hex24 addr
-    puts "...\r\n"
+    puts "\r\n"
     call addr
 \
 
 /cmd_help
-    puts "SLAG OS Monitor Commands:\r\n"
-    puts "  peek <addr>            - dump 16 bytes at hex addr\r\n"
-    puts "  poke <addr> <val>      - write hex byte to addr\r\n"
-    puts "  fill <addr> <len> <v>  - fill memory range\r\n"
-    puts "  vga                    - write test gradient to VRAM\r\n"
-    puts "  run <addr>             - call subroutine at addr\r\n"
-    puts "  halt                   - halt 68000 CPU\r\n"
+    puts "COMMANDS:\r\n"
+    puts " peek <addr>          dump 8 bytes\r\n"
+    puts " poke <addr> <val>    write byte\r\n"
+    puts " fill <addr> <n> <v>  fill range\r\n"
+    puts " cls                  clear VGA\r\n"
+    puts " vga                  test pattern\r\n"
+    puts " run <addr>           call addr\r\n"
+    puts " halt                 stop CPU\r\n"
 \
 
 /main
-    puts "\r\n========================================\r\n"
-    puts "  UNIT-68 / SLAG OS v0.1 MONITOR\r\n"
-    puts "  Type 'help' for commands\r\n"
-    puts "========================================\r\n"
+    FG_COLOR.b <- 0x76
+    BG_COLOR.b <- 0x24
+    vga_clear
+
+    puts "======================================\r\n"
+    puts "  UNIT-68 / SLAG OS v0.2\r\n"
+    puts "  40x25 VGA + SERIAL MONITOR\r\n"
+    puts "======================================\r\n"
 
     @ 1 == 1
         puts "slag> "
         readline
 
         ? (skip_spaces LINE_BUF).b == 0
-            -- ignore blank line
         ;
         ? cmd_is "help"
             cmd_help
+        ;
+        ? cmd_is "cls"
+            vga_clear
         ;
         ? cmd_is "peek"
             cmd_peek
