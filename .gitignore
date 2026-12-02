@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+*.bin
+*.rom
+*.elf
+.DS_Store
+Thumbs.db

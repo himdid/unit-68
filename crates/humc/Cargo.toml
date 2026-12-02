@@ -1,0 +1,7 @@
+[package]
+name = "humc"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform compiler for the HUM systems programming language"
+
+[dependencies]

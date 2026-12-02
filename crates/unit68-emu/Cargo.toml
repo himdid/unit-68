@@ -1,0 +1,7 @@
+[package]
+name = "unit68-emu"
+version = "0.1.0"
+edition = "2021"
+description = "Cycle/bus-accurate Motorola 68000 emulator for the UNIT-68 discrete breadboard PC"
+
+[dependencies]
