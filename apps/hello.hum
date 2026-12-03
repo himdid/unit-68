@@ -2,17 +2,17 @@
 -- Standalone user program loaded into SRAM @ 0x012000 using SLAG OS syscalls
 
 /main
-    syscall 1 "\r\n[USER APP @ 0x012000] I hate you via TRAP #0!\r\n"
+    syscall 1 "\r\n====================================\r\n"
+    syscall 1 "  HELLO FROM USER SPACE @ 0x012000! \r\n"
+    syscall 1 "====================================\r\n"
 
-    -- Draw a 64x32 cyan box at (128, 120) via syscall 4 (vga_pixel)
-    y.l <- 120
-    @ y < 152
-        x.l <- 128
-        @ x < 192
-            syscall 4 x y 0x1F
-            x <- x + 1
-        ;
-        y <- y + 1
+    t.l <- syscall 5
+    syscall 1 "Current 60Hz VBlank Ticks: "
+    ? t == 0
+        syscall 1 "0\r\n"
+    ;
+    ? t != 0
+        syscall 1 "ACTIVE!\r\n"
     ;
 
     syscall 1 "[USER APP] Returning to SLAG OS shell...\r\n"

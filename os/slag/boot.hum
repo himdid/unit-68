@@ -1,17 +1,25 @@
 -- os/slag/boot.hum --
--- SLAG OS v0.5 Kernel (TRAP #0 Syscalls, 60Hz VBlank IRQ4, VGA Console & Serial Loader)
+-- SLAG OS v0.6 Kernel (TRAP #0 Syscalls, 60Hz VBlank IRQ4, Fast 32-bit VGA Console & slagfs)
 
-UART_STAT    = 0xFF0000
-UART_DATA    = 0xFF0002
-VRAM         = 0xF00000
-FONT_BASE    = 0x00F000
+UART_STAT     = 0xFF0000
+UART_DATA     = 0xFF0002
+VRAM          = 0xF00000
+FONT_BASE     = 0x00F000
 
-LINE_BUF     = 0x010000
-CUR_X        = 0x010100
-CUR_Y        = 0x010104
-FG_COLOR     = 0x010108
-BG_COLOR     = 0x01010C
-VBLANK_TICKS = 0x010110
+LINE_BUF      = 0x010000
+CUR_X         = 0x010100
+CUR_Y         = 0x010104
+FG_COLOR      = 0x010108
+BG_COLOR      = 0x01010C
+VBLANK_TICKS  = 0x010110
+LAST_LOAD_LEN = 0x010114
+
+-- slagfs RAM-disk directory & payload allocator
+FS_DIR_BASE   = 0x011000   -- 16 entries * 32 bytes = 512 bytes (0x011000..0x0111FF)
+FS_NEXT_PTR   = 0x011200   -- Next free payload address in high SRAM
+FS_DATA_BASE  = 0x017000   -- 32 KB file storage (0x017000..0x01EFFF)
+FS_DATA_END   = 0x01F000   -- Top of file storage (leaves 4 KB for SSP @ 0x020000)
+USER_BASE     = 0x012000   -- Active executable load/run slot
 
 -- 60 Hz VBlank Autovector Interrupt Handler (Vector 28 @ 0x000070)
 /vblank_irq
@@ -19,11 +27,12 @@ VBLANK_TICKS = 0x010110
 \
 
 /vga_clear
-    bg.b <- BG_COLOR.b
+    bg.l <- BG_COLOR.b & 0xFF
+    bg32.l <- (bg << 24) | (bg << 16) | (bg << 8) | bg
     i.l <- 0
     @ i < 64000
-        (VRAM + i).b <- bg
-        i <- i + 1
+        (VRAM + i).l <- bg32
+        i <- i + 4
     ;
     CUR_X.l <- 0
     CUR_Y.l <- 0
@@ -34,14 +43,15 @@ VBLANK_TICKS = 0x010110
     src.l <- VRAM + 2560
     i.l <- 0
     @ i < 61440
-        (dst + i).b <- (src + i).b
-        i <- i + 1
+        (dst + i).l <- (src + i).l
+        i <- i + 4
     ;
-    bg.b <- BG_COLOR.b
+    bg.l <- BG_COLOR.b & 0xFF
+    bg32.l <- (bg << 24) | (bg << 16) | (bg << 8) | bg
     j.l <- 61440
     @ j < 64000
-        (VRAM + j).b <- bg
-        j <- j + 1
+        (VRAM + j).l <- bg32
+        j <- j + 4
     ;
 \
 
@@ -153,6 +163,138 @@ VBLANK_TICKS = 0x010110
     put_hex8 addr
 \
 
+/put_uint n.l
+    ? n >= 10
+        q.l <- 0
+        rem.l <- n
+        @ rem >= 10
+            rem <- rem - 10
+            q <- q + 1
+        ;
+        put_uint q
+        putc (rem + 48)
+        <-
+    ;
+    putc (n + 48)
+\
+
+-- ============================================================================
+-- slagfs RAM-Disk Helpers
+-- ============================================================================
+
+/fs_init
+    i.l <- 0
+    @ i < 512
+        (FS_DIR_BASE + i).l <- 0
+        i <- i + 4
+    ;
+    FS_NEXT_PTR.l <- FS_DATA_BASE
+    LAST_LOAD_LEN.l <- 0
+\
+
+/str_eq a.l b.l
+    i.l <- 0
+    @ 1 == 1
+        ca.b <- (a + i).b
+        cb.b <- (b + i).b
+        ? ca != cb
+            <- 0
+        ;
+        ? ca == 0
+            <- 1
+        ;
+        i <- i + 1
+    ;
+    <- 0
+\
+
+/fs_find_entry name.l
+    slot.l <- 0
+    @ slot < 16
+        ent.l <- FS_DIR_BASE + (slot << 5)
+        ? (ent + 24).b == 1
+            ? str_eq ent name
+                <- ent
+            ;
+        ;
+        slot <- slot + 1
+    ;
+    <- 0
+\
+
+/fs_find_data name.l
+    ent.l <- fs_find_entry name
+    ? ent == 0
+        <- 0
+    ;
+    <- (ent + 16).l
+\
+
+/fs_find_size name.l
+    ent.l <- fs_find_entry name
+    ? ent == 0
+        <- 0
+    ;
+    <- (ent + 20).l
+\
+
+/fs_alloc_file name.l len.l
+    old.l <- fs_find_entry name
+    ? old != 0
+        (old + 24).b <- 0
+    ;
+
+    ptr.l <- (FS_NEXT_PTR.l + 3) & 0xFFFFFC
+    ? ptr + len > FS_DATA_END
+        <- 0
+    ;
+
+    slot.l <- 0
+    found.l <- 0
+    @ slot < 16
+        ent.l <- FS_DIR_BASE + (slot << 5)
+        ? (ent + 24).b == 0
+            found <- ent
+            brk
+        ;
+        slot <- slot + 1
+    ;
+    ? found == 0
+        <- 0
+    ;
+
+    i.l <- 0
+    @ i < 15
+        c.b <- (name + i).b
+        (found + i).b <- c
+        ? c == 0
+            brk
+        ;
+        i <- i + 1
+    ;
+    (found + 15).b <- 0
+
+    (found + 16).l <- ptr
+    (found + 20).l <- len
+    (found + 24).b <- 1
+
+    FS_NEXT_PTR.l <- ptr + len
+    <- ptr
+\
+
+/fs_delete name.l
+    ent.l <- fs_find_entry name
+    ? ent == 0
+        <- 0
+    ;
+    (ent + 24).b <- 0
+    <- 1
+\
+
+-- ============================================================================
+-- Command Line Parsing & Shell
+-- ============================================================================
+
 /readline
     pos.l <- 0
     @ 1 == 1
@@ -222,6 +364,16 @@ VBLANK_TICKS = 0x010110
     <- p
 \
 
+/arg_str idx.l
+    start.l <- arg_ptr idx
+    p.l <- start
+    @ (p).b != 0 && (p).b != 32
+        p <- p + 1
+    ;
+    (p).b <- 0
+    <- start
+\
+
 /cmd_is cmd.l
     p.l <- skip_spaces LINE_BUF
     i.l <- 0
@@ -279,6 +431,7 @@ VBLANK_TICKS = 0x010110
 /cmd_load
     addr.l <- parse_hex (arg_ptr 1)
     len.l  <- parse_hex (arg_ptr 2)
+    LAST_LOAD_LEN.l <- len
     puts "RX "
     put_hex24 len
     puts "B -> "
@@ -326,6 +479,127 @@ VBLANK_TICKS = 0x010110
     puts "\r\n"
 \
 
+/cmd_ls
+    count.l <- 0
+    slot.l <- 0
+    @ slot < 16
+        ent.l <- FS_DIR_BASE + (slot << 5)
+        ? (ent + 24).b == 1
+            puts "  "
+            puts ent
+            puts " ("
+            put_uint (ent + 20).l
+            puts "B @ "
+            put_hex24 (ent + 16).l
+            puts ")\r\n"
+            count <- count + 1
+        ;
+        slot <- slot + 1
+    ;
+    ? count == 0
+        puts "  (empty)\r\n"
+    ;
+    puts "FREE: "
+    put_uint (FS_DATA_END - FS_NEXT_PTR.l)
+    puts "B\r\n"
+\
+
+/cmd_save
+    len.l <- parse_hex (arg_ptr 2)
+    name.l <- arg_str 1
+    dst.l <- fs_alloc_file name len
+    ? dst == 0
+        puts "ERR: SLAGFS FULL\r\n"
+        <-
+    ;
+    puts "RX "
+    put_hex24 len
+    puts "B -> "
+    puts name
+    puts "...\r\n"
+    i.l <- 0
+    @ i < len
+        (dst + i).b <- getc
+        i <- i + 1
+    ;
+    puts "SAVED "
+    put_hex24 len
+    puts " BYTES\r\n"
+\
+
+/cmd_stash
+    len.l <- parse_hex (arg_ptr 2)
+    ? len == 0
+        len <- LAST_LOAD_LEN.l
+    ;
+    name.l <- arg_str 1
+    ? (name).b == 0 || len == 0
+        puts "ERR: USAGE stash <name> [len]\r\n"
+        <-
+    ;
+    dst.l <- fs_alloc_file name len
+    ? dst == 0
+        puts "ERR: SLAGFS FULL\r\n"
+        <-
+    ;
+    i.l <- 0
+    @ i < len
+        (dst + i).b <- (USER_BASE + i).b
+        i <- i + 1
+    ;
+    puts "STASHED "
+    put_hex24 len
+    puts "B AS "
+    puts name
+    puts "\r\n"
+\
+
+/cmd_x
+    name.l <- arg_str 1
+    src.l <- fs_find_data name
+    size.l <- fs_find_size name
+    ? src == 0
+        puts "ERR: NOT FOUND\r\n"
+        <-
+    ;
+    i.l <- 0
+    @ i < size
+        (USER_BASE + i).b <- (src + i).b
+        i <- i + 1
+    ;
+    puts "EXEC "
+    puts name
+    puts "\r\n"
+    call USER_BASE
+    puts "\r\n"
+\
+
+/cmd_c
+    name.l <- arg_str 1
+    src.l <- fs_find_data name
+    size.l <- fs_find_size name
+    ? src == 0
+        puts "ERR: NOT FOUND\r\n"
+        <-
+    ;
+    i.l <- 0
+    @ i < size
+        putc (src + i).b
+        i <- i + 1
+    ;
+    puts "\r\n"
+\
+
+/cmd_rm
+    name.l <- arg_str 1
+    ok.l <- fs_delete name
+    ? ok == 0
+        puts "ERR: NOT FOUND\r\n"
+        <-
+    ;
+    puts "REMOVED\r\n"
+\
+
 /cmd_help
     puts "COMMANDS:\r\n"
     puts " peek <addr>          dump 8 bytes\r\n"
@@ -336,6 +610,12 @@ VBLANK_TICKS = 0x010110
     puts " cls                  clear VGA\r\n"
     puts " vga                  test pattern\r\n"
     puts " run <addr>           call addr\r\n"
+    puts " ls                   list slagfs\r\n"
+    puts " save <name> <len>    RX to slagfs\r\n"
+    puts " stash <name> [len]   012000->slagfs\r\n"
+    puts " x <name>             run slagfs bin\r\n"
+    puts " c <name>             print text\r\n"
+    puts " rm <name>            delete file\r\n"
     puts " halt                 stop CPU\r\n"
 \
 
@@ -346,6 +626,8 @@ VBLANK_TICKS = 0x010110
 --   id 3: vga_clear()
 --   id 4: vga_pixel(a1 = x, a2 = y, a3 = color)
 --   id 5: ticks() -> 60Hz VBlank counter
+--   id 6: fs_find_data(a1 = name_addr) -> data_addr or 0
+--   id 7: fs_find_size(a1 = name_addr) -> byte_len or 0
 /slag_syscall id.l a1.l a2.l a3.l
     ? id == 0
         putc a1
@@ -369,6 +651,12 @@ VBLANK_TICKS = 0x010110
     ? id == 5
         <- VBLANK_TICKS.l
     ;
+    ? id == 6
+        <- fs_find_data a1
+    ;
+    ? id == 7
+        <- fs_find_size a1
+    ;
     <- 0
 \
 
@@ -376,10 +664,11 @@ VBLANK_TICKS = 0x010110
     VBLANK_TICKS.l <- 0
     FG_COLOR.b <- 0x76
     BG_COLOR.b <- 0x24
+    fs_init
     vga_clear
 
     puts "======================================\r\n"
-    puts "  UNIT-68 / SLAG OS v0.5\r\n"
+    puts "  UNIT-68 / SLAG OS v0.6 + SLAGFS\r\n"
     puts "  TRAP #0 + 60Hz VBLANK IRQ4 KERNEL\r\n"
     puts "======================================\r\n"
 
@@ -415,6 +704,24 @@ VBLANK_TICKS = 0x010110
         ;
         ? cmd_is "run"
             cmd_run
+        ;
+        ? cmd_is "ls"
+            cmd_ls
+        ;
+        ? cmd_is "save"
+            cmd_save
+        ;
+        ? cmd_is "stash"
+            cmd_stash
+        ;
+        ? cmd_is "x"
+            cmd_x
+        ;
+        ? cmd_is "c"
+            cmd_c
+        ;
+        ? cmd_is "rm"
+            cmd_rm
         ;
         ? cmd_is "halt"
             halt

@@ -3,13 +3,11 @@ use std::fs;
 use std::process;
 
 fn print_usage() {
+    eprintln!("HUM Toolchain v0.2");
     eprintln!("Usage:");
-    eprintln!("  humc build <input.hum> -o <output.bin> [--base <hex_addr>]");
-    eprintln!("  humc rom   <input.hum> -o <output.rom>");
-    eprintln!();
-    eprintln!("Examples:");
-    eprintln!("  humc build apps/hello.hum -o apps/hello.bin --base 0x012000");
-    eprintln!("  humc rom   os/slag/boot.hum -o os/slag/boot.rom");
+    eprintln!("  hum run   <input.hum>                             Execute standalone on host");
+    eprintln!("  hum build <input.hum> -o <out.bin> [--base HEX]   Compile M68k SRAM binary");
+    eprintln!("  hum rom   <input.hum> -o <out.rom>                Compile 64 KB M68k ROM");
 }
 
 fn parse_u32_arg(s: &str) -> Result<u32, String> {
@@ -25,13 +23,32 @@ fn parse_u32_arg(s: &str) -> Result<u32, String> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 5 {
+    if args.len() < 3 {
         print_usage();
         process::exit(1);
     }
 
     let mode = args[1].as_str();
     let input_path = &args[2];
+
+    let source = match fs::read_to_string(input_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error reading '{}': {}", input_path, e);
+            process::exit(1);
+        }
+    };
+
+    if mode == "run" {
+        match humc::run_standalone(&source) {
+            Ok(code) => process::exit(code as i32),
+            Err(err) => {
+                eprintln!("HUM RUNTIME ERROR [{}]: {}", input_path, err);
+                process::exit(1);
+            }
+        }
+    }
+
     let mut output_path: Option<String> = None;
     let mut base_addr: u32 = 0x012000;
 
@@ -52,13 +69,10 @@ fn main() {
                     eprintln!("Error: missing address after --base");
                     process::exit(1);
                 }
-                base_addr = match parse_u32_arg(&args[i]) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        process::exit(1);
-                    }
-                };
+                base_addr = parse_u32_arg(&args[i]).unwrap_or_else(|e| {
+                    eprintln!("Error: {}", e);
+                    process::exit(1);
+                });
             }
             other => {
                 eprintln!("Unknown argument '{}'", other);
@@ -69,21 +83,10 @@ fn main() {
         i += 1;
     }
 
-    let out_file = match output_path {
-        Some(p) => p,
-        None => {
-            eprintln!("Error: -o <output> is required");
-            process::exit(1);
-        }
-    };
-
-    let source = match fs::read_to_string(input_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error reading '{}': {}", input_path, e);
-            process::exit(1);
-        }
-    };
+    let out_file = output_path.unwrap_or_else(|| {
+        eprintln!("Error: -o <output> is required");
+        process::exit(1);
+    });
 
     let binary = match mode {
         "rom" => humc::compile_to_m68k_rom(&source),
@@ -97,21 +100,11 @@ fn main() {
 
     match binary {
         Ok(bytes) => {
-            if let Err(e) = fs::write(&out_file, &bytes) {
+            fs::write(&out_file, &bytes).unwrap_or_else(|e| {
                 eprintln!("Error writing '{}': {}", out_file, e);
                 process::exit(1);
-            }
-            if mode == "rom" {
-                println!("OK: built 64 KB ROM -> {} ({} bytes)", out_file, bytes.len());
-            } else {
-                println!(
-                    "OK: built SRAM binary @ 0x{:06X} -> {} ({} bytes / 0x{:X})",
-                    base_addr,
-                    out_file,
-                    bytes.len(),
-                    bytes.len()
-                );
-            }
+            });
+            println!("OK -> {} ({} bytes)", out_file, bytes.len());
         }
         Err(err) => {
             eprintln!("COMPILE ERROR [{}]: {}", input_path, err);

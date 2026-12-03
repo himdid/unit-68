@@ -1,182 +1,322 @@
 -- apps/snake.hum --
 -- 60 Hz VBlank-Paced VGA Snake for UNIT-68 / SLAG OS (SRAM @ 0x012000)
--- Controls: W/A/S/D to steer, Q to return to SLAG OS
+-- Controls: W/A/S/D to steer, Q to quit back to SLAG OS
 
-UART_STAT = 0xFF0000
-UART_DATA = 0xFF0002
+UART_STAT   = 0xFF0000
+UART_DATA   = 0xFF0002
+VRAM        = 0xF00000
+FONT_BASE   = 0x00F000
 
--- Ring buffer arrays in free User SRAM
-SNAKE_X   = 0x016000
-SNAKE_Y   = 0x016100
+-- Game state & segment ring buffer in user SRAM (0x015000..0x0153FF)
+SNAKE_X     = 0x015000   -- 128 bytes: X grid coords (0..39)
+SNAKE_Y     = 0x015080   -- 128 bytes: Y grid coords (1..24)
+SNAKE_LEN   = 0x015100   -- .l current length
+DIR_X       = 0x015104   -- .l (-1, 0, 1)
+DIR_Y       = 0x015108   -- .l (-1, 0, 1)
+FOOD_X      = 0x01510C   -- .l
+FOOD_Y      = 0x015110   -- .l
+SCORE       = 0x015114   -- .l
+RNG_STATE   = 0x015118   -- .l
+GROW_PEND   = 0x01511C   -- .l (1 when apple eaten on this step)
 
-/draw_cell gx.l gy.l col.b
-    px0.l <- gx * 8
-    py0.l <- gy * 8
-    dy.l <- 0
-    @ dy < 8
-        dx.l <- 0
-        @ dx < 8
-            syscall 4 (px0 + dx) (py0 + dy) col
-            dx <- dx + 1
-        ;
-        dy <- dy + 1
+-- Colors (VGA 8-bit palette)
+COL_BG      = 0x00
+COL_WALL    = 0x15
+COL_SNAKE   = 0x2F
+COL_HEAD    = 0x37
+COL_FOOD    = 0x28
+COL_HUD_FG  = 0x76
+COL_HUD_BG  = 0x08
+
+/draw_tile gx.l gy.l col.b
+    px.l <- gx << 3
+    py.l <- gy << 3
+    c32.l <- (col & 0xFF)
+    c32 <- (c32 << 24) | (c32 << 16) | (c32 << 8) | c32
+    r.l <- 0
+    @ r < 8
+        addr.l <- VRAM + ((py + r) * 320) + px
+        (addr).l <- c32
+        (addr + 4).l <- c32
+        r <- r + 1
     ;
 \
 
-/draw_walls
+/draw_glyph ch.b gx.l gy.l fg.b bg.b
+    idx.l <- ch - 32
+    ? ch < 32 || ch > 126
+        idx <- 0
+    ;
+    glyph.l <- FONT_BASE + (idx * 8)
+    px.l <- gx << 3
+    py.l <- gy << 3
+
+    py_i.l <- 0
+    @ py_i < 8
+        bits.b <- (glyph + py_i).b
+        row_addr.l <- VRAM + ((py + py_i) * 320) + px
+        px_i.l <- 0
+        @ px_i < 8
+            mask.b <- 1 << px_i
+            ? (bits & mask) != 0
+                (row_addr + px_i).b <- fg
+            ;
+            ? (bits & mask) == 0
+                (row_addr + px_i).b <- bg
+            ;
+            px_i <- px_i + 1
+        ;
+        py_i <- py_i + 1
+    ;
+\
+
+/draw_hud_str str.l gx.l gy.l
+    i.l <- 0
+    @ (str + i).b != 0
+        draw_glyph (str + i).b (gx + i) gy COL_HUD_FG COL_HUD_BG
+        i <- i + 1
+    ;
+\
+
+/draw_hud_num3 val.l gx.l gy.l
+    v.l <- val
+    ? v > 999
+        v <- 999
+    ;
+    h.l <- 0
+    @ v >= 100
+        v <- v - 100
+        h <- h + 1
+    ;
+    t.l <- 0
+    @ v >= 10
+        v <- v - 10
+        t <- t + 1
+    ;
+    draw_glyph (h + 48) gx gy COL_HUD_FG COL_HUD_BG
+    draw_glyph (t + 48) (gx + 1) gy COL_HUD_FG COL_HUD_BG
+    draw_glyph (v + 48) (gx + 2) gy COL_HUD_FG COL_HUD_BG
+\
+
+/update_hud
     x.l <- 0
     @ x < 40
-        draw_cell x 1 0x49
-        draw_cell x 24 0x49
+        draw_glyph 32 x 0 COL_HUD_FG COL_HUD_BG
         x <- x + 1
     ;
+    draw_hud_str "SNAKE  SCORE:" 1 0
+    draw_hud_num3 SCORE.l 14 0
+    draw_hud_str "LEN:" 20 0
+    draw_hud_num3 SNAKE_LEN.l 24 0
+    draw_hud_str "[WASD/Q]" 31 0
+\
+
+/rand_next
+    s.l <- RNG_STATE.l
+    s <- s ^ (s << 13)
+    s <- s ^ (s >> 17)
+    s <- s ^ (s << 5)
+    ? s == 0
+        s <- 0xACE1
+    ;
+    RNG_STATE.l <- s
+    <- s
+\
+
+/spawn_food
+    @ 1 == 1
+        r1.l <- rand_next & 0x3FF
+        @ r1 >= 38
+            r1 <- r1 - 38
+        ;
+        fx.l <- 1 + r1
+
+        r2.l <- rand_next & 0x3FF
+        @ r2 >= 22
+            r2 <- r2 - 22
+        ;
+        fy.l <- 2 + r2
+
+        -- Avoid spawning directly on the snake body
+        hit.l <- 0
+        i.l <- 0
+        len.l <- SNAKE_LEN.l
+        @ i < len
+            ? (SNAKE_X + i).b == fx && (SNAKE_Y + i).b == fy
+                hit <- 1
+                brk
+            ;
+            i <- i + 1
+        ;
+        ? hit == 0
+            FOOD_X.l <- fx
+            FOOD_Y.l <- fy
+            draw_tile fx fy COL_FOOD
+            <-
+        ;
+    ;
+\
+
+/draw_arena
+    syscall 3
+    -- Top & bottom walls (rows 1 and 24; row 0 is HUD)
+    x.l <- 0
+    @ x < 40
+        draw_tile x 1 COL_WALL
+        draw_tile x 24 COL_WALL
+        x <- x + 1
+    ;
+    -- Left & right walls (cols 0 and 39, rows 1..24)
     y.l <- 1
     @ y < 25
-        draw_cell 0 y 0x49
-        draw_cell 39 y 0x49
+        draw_tile 0 y COL_WALL
+        draw_tile 39 y COL_WALL
         y <- y + 1
     ;
 \
 
-/hits_snake cx.l cy.l tail_idx.l len.l
-    i.l <- 0
-    @ i < len
-        slot.l <- (tail_idx + i) & 255
-        sx.l <- (SNAKE_X + slot).b
-        sy.l <- (SNAKE_Y + slot).b
-        ? sx == cx && sy == cy
+/poll_input
+    ? (UART_STAT.b & 1) == 0
+        <- 0
+    ;
+    ch.b <- UART_DATA.b
+    dx.l <- DIR_X.l
+    dy.l <- DIR_Y.l
+
+    ? (ch == 'w' || ch == 'W') && dy != 1
+        DIR_X.l <- 0
+        DIR_Y.l <- 0 - 1
+    ;
+    ? (ch == 's' || ch == 'S') && dy != (0 - 1)
+        DIR_X.l <- 0
+        DIR_Y.l <- 1
+    ;
+    ? (ch == 'a' || ch == 'A') && dx != 1
+        DIR_X.l <- 0 - 1
+        DIR_Y.l <- 0
+    ;
+    ? (ch == 'd' || ch == 'D') && dx != (0 - 1)
+        DIR_X.l <- 1
+        DIR_Y.l <- 0
+    ;
+    ? ch == 'q' || ch == 'Q'
+        <- 1
+    ;
+    <- 0
+\
+
+/wait_frames count.l
+    start.l <- syscall 5
+    @ (syscall 5) - start < count
+        ? poll_input == 1
             <- 1
         ;
-        i <- i + 1
     ;
     <- 0
 \
 
 /main
-    syscall 3
-    syscall 1 "UNIT-68 SNAKE 60Hz [W/A/S/D | Q: Quit]"
-    draw_walls
+    t.l <- syscall 5
+    ? t == 0
+        t <- 0x1337
+    ;
+    RNG_STATE.l <- t
 
-    head_idx.l <- 3
-    tail_idx.l <- 0
-    len.l <- 4
+    SCORE.l <- 0
+    SNAKE_LEN.l <- 4
+    DIR_X.l <- 1
+    DIR_Y.l <- 0
+    GROW_PEND.l <- 0
 
-    (SNAKE_X + 0).b <- 7
-    (SNAKE_Y + 0).b <- 12
-    (SNAKE_X + 1).b <- 8
-    (SNAKE_Y + 1).b <- 12
-    (SNAKE_X + 2).b <- 9
-    (SNAKE_Y + 2).b <- 12
-    (SNAKE_X + 3).b <- 10
-    (SNAKE_Y + 3).b <- 12
+    -- Initialize 4 segments at center of arena
+    i.l <- 0
+    @ i < 4
+        (SNAKE_X + i).b <- 20 - i
+        (SNAKE_Y + i).b <- 12
+        i <- i + 1
+    ;
 
-    draw_cell 7 12 0x18
-    draw_cell 8 12 0x18
-    draw_cell 9 12 0x18
-    draw_cell 10 12 0x1C
+    draw_arena
+    update_hud
 
-    dir.l <- 0
-    next_dir.l <- 0
-    hx.l <- 10
-    hy.l <- 12
-
-    -- Seed PRNG with live 60 Hz VBlank tick counter
-    rng.l <- (syscall 5) ^ 0x13579BDF
-    food_x.l <- 24
-    food_y.l <- 12
-    draw_cell food_x food_y 0xE0
-
-    -- Start at 7 VBlank ticks per step (~8.5 moves/sec), faster as length grows
-    step_ticks.l <- 7
-    last_tick.l <- syscall 5
-
-    alive.l <- 1
-    @ alive == 1
-        -- Wait until `step_ticks` 60 Hz VBlank interrupts have elapsed while polling keys
-        @ ((syscall 5) - last_tick) < step_ticks
-            ? (UART_STAT.b & 1) != 0
-                key.b <- UART_DATA.b
-                ? (key == 'w' || key == 'W') && dir != 1
-                    next_dir <- 3
-                ;
-                ? (key == 's' || key == 'S') && dir != 3
-                    next_dir <- 1
-                ;
-                ? (key == 'a' || key == 'A') && dir != 0
-                    next_dir <- 2
-                ;
-                ? (key == 'd' || key == 'D') && dir != 2
-                    next_dir <- 0
-                ;
-                ? key == 'q' || key == 'Q'
-                    syscall 3
-                    syscall 1 "Quit Snake. Returning to SLAG OS...\r\n"
-                    <-
-                ;
-            ;
+    i <- 0
+    @ i < 4
+        col.b <- COL_SNAKE
+        ? i == 0
+            col <- COL_HEAD
         ;
-        last_tick <- syscall 5
-        dir <- next_dir
+        draw_tile (SNAKE_X + i).b (SNAKE_Y + i).b col
+        i <- i + 1
+    ;
 
-        ? dir == 0
-            hx <- hx + 1
-        ;
-        ? dir == 1
-            hy <- hy + 1
-        ;
-        ? dir == 2
-            hx <- hx - 1
-        ;
-        ? dir == 3
-            hy <- hy - 1
+    spawn_food
+
+    @ 1 == 1
+        ? wait_frames 6 == 1
+            syscall 3
+            syscall 1 "Quit Snake. Returning to SLAG OS...\r\n"
+            <-
         ;
 
+        len.l <- SNAKE_LEN.l
+        hx.l <- (SNAKE_X).b + DIR_X.l
+        hy.l <- (SNAKE_Y).b + DIR_Y.l
+
+        -- Wall collision check (arena interior is x=1..38, y=2..23)
         ? hx <= 0 || hx >= 39 || hy <= 1 || hy >= 24
-            alive <- 0
+            brk
         ;
 
-        ? alive == 1 && (hits_snake hx hy tail_idx len) == 1
-            alive <- 0
+        -- Self collision check
+        self_hit.l <- 0
+        i <- 0
+        @ i < len
+            ? (SNAKE_X + i).b == hx && (SNAKE_Y + i).b == hy
+                self_hit <- 1
+                brk
+            ;
+            i <- i + 1
+        ;
+        ? self_hit == 1
+            brk
         ;
 
-        ? alive == 1
-            prev_x.l <- (SNAKE_X + head_idx).b
-            prev_y.l <- (SNAKE_Y + head_idx).b
-            draw_cell prev_x prev_y 0x18
-
-            head_idx <- (head_idx + 1) & 255
-            (SNAKE_X + head_idx).b <- hx
-            (SNAKE_Y + head_idx).b <- hy
-            draw_cell hx hy 0x1C
-
-            ? hx == food_x && hy == food_y
-                ? len < 250
-                    len <- len + 1
-                ;
-                ? (len & 3) == 0 && step_ticks > 2
-                    step_ticks <- step_ticks - 1
-                ;
-                placed.l <- 0
-                @ placed == 0
-                    rng <- (rng * 1103515245) + 12345
-                    cand_x.l <- ((rng >> 16) & 31) + 4
-                    rng <- (rng * 1103515245) + 12345
-                    cand_y.l <- ((rng >> 16) & 15) + 4
-                    ? (hits_snake cand_x cand_y tail_idx len) == 0
-                        food_x <- cand_x
-                        food_y <- cand_y
-                        placed <- 1
-                    ;
-                ;
-                draw_cell food_x food_y 0xE0
+        -- Check apple collision
+        ate.l <- 0
+        ? hx == FOOD_X.l && hy == FOOD_Y.l
+            ate <- 1
+            SCORE.l <- SCORE.l + 10
+            ? len < 120
+                len <- len + 1
+                SNAKE_LEN.l <- len
+                GROW_PEND.l <- 1
             ;
+            update_hud
+        ;
 
-            ? hx != food_x || hy != food_y
-                tx.l <- (SNAKE_X + tail_idx).b
-                ty.l <- (SNAKE_Y + tail_idx).b
-                draw_cell tx ty 0x24
-                tail_idx <- (tail_idx + 1) & 255
-            ;
+        -- Erase old tail unless we just grew
+        ? GROW_PEND.l == 0
+            tail_idx.l <- len - 1
+            draw_tile (SNAKE_X + tail_idx).b (SNAKE_Y + tail_idx).b COL_BG
+        ;
+        GROW_PEND.l <- 0
+
+        -- Shift body segments backward from tail to index 1
+        k.l <- len - 1
+        @ k > 0
+            (SNAKE_X + k).b <- (SNAKE_X + k - 1).b
+            (SNAKE_Y + k).b <- (SNAKE_Y + k - 1).b
+            k <- k - 1
+        ;
+
+        -- Recolor old neck to body green, place new head
+        draw_tile (SNAKE_X + 1).b (SNAKE_Y + 1).b COL_SNAKE
+        (SNAKE_X).b <- hx
+        (SNAKE_Y).b <- hy
+        draw_tile hx hy COL_HEAD
+
+        ? ate == 1
+            spawn_food
         ;
     ;
 
